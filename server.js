@@ -10,17 +10,17 @@ const PORT = process.env.PORT || 3000;
 // ==========================================
 // SECURITY & BOUNDARY ENFORCEMENT MIDDLEWARE
 // ==========================================
-app.use(helmet()); // Sets protective HTTP headers (XSS, Clickjacking, etc.)
-app.use(express.json({ limit: '10kb' })); // Body parser protection against large payloads
-app.use(hpp()); // Prevents HTTP Parameter Pollution attacks
+app.use(helmet());                 // Sets protective HTTP headers
+app.use(express.json({ limit: '10kb' })); // Guard against large payload DoS attacks
+app.use(hpp());                    // Prevents HTTP Parameter Pollution attacks
 
 // Connect securely via the PgBouncer Proxy port (6432)
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL.replace(':5432/', ':6432/')
 });
 
-// Test proxy pooling pool health
-pool.on('error', (err) => console.error('Unexpected PgBouncer proxy error:', err));
+// Log proxy connection pool health updates
+pool.on('error', (err) => console.error('⚙️ Unexpected PgBouncer proxy error:', err));
 
 // ==========================================
 // 1. DASHBOARD ENDPOINT (Microsecond Layer)
@@ -82,6 +82,7 @@ app.get('/api/v1/analytics/realtime', async (req, res, next) => {
 // ==========================================
 // 3. TENANT DISTRIBUTION ENDPOINT
 // ==========================================
+// Tracks operational health metrics for the trailing 7 days
 app.get('/api/v1/tenants/:id/status', async (req, res, next) => {
   try {
     const tenantId = parseInt(req.params.id, 10);
@@ -104,37 +105,41 @@ app.get('/api/v1/tenants/:id/status', async (req, res, next) => {
 // ==========================================
 // 4. INGESTION DATA PIPELINE ENDPOINT
 // ==========================================
+// High-throughput entry point mapping directly to connection proxies
 app.post('/api/v1/telemetry', async (req, res, next) => {
   try {
     const { tenant_id, device_id, cpu_utilization, memory_utilization, status } = req.body;
 
-    if (!tenant_id || !device_id || !status) {
+    // Structural validation constraint checks
+    if (tenant_id === undefined || device_id === undefined || !status) {
       return res.status(400).json({ error: 'Missing mandatory payload fields.' });
     }
 
     const query = `
       INSERT INTO telemetry_logs (tenant_id, device_id, cpu_utilization, memory_utilization, status, created_at)
-      VALUES ($1, $2, $3, $4, $5, NOW())
+      VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
       RETURNING id, created_at;
     `;
 
     const { rows } = await pool.query(query, [
       parseInt(tenant_id, 10), 
       parseInt(device_id, 10), 
-      cpu_utilization, 
-      memory_utilization, 
-      status
+      parseFloat(cpu_utilization), 
+      parseFloat(memory_utilization), 
+      String(status).toUpperCase()
     ]);
     
-    res.status(21).json({ status: 'accepted', record: rows[0] });
+    res.status(201).json({ status: 'accepted', record: rows[0] });
   } catch (err) {
     next(err);
   }
 });
 
-// Global Error Handler Boundary
+// ==========================================
+// GLOBAL APPLICATION ERROR BOUNDARY
+// ==========================================
 app.use((err, req, res, next) => {
-  console.error('⚙️ API Error Boundary Triggered:', err.stack);
+  console.error('⚙️ API Error Boundary Triggered:', err.message);
   res.status(500).json({ error: 'Internal Server Error', security_boundary: true });
 });
 
