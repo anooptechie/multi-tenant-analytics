@@ -11,6 +11,9 @@
   "description": "",
   "dependencies": {
     "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "helmet": "^8.2.0",
+    "hpp": "^0.2.3",
     "pg": "^8.21.0",
     "pg-copy-streams": "^7.0.0"
   }
