@@ -1,460 +1,160 @@
-Multi-Tenant Analytics Ingestion & Performance Engineering Platform
+# Multi-Tenant Analytics Engine
+### PostgreSQL performance engineering across 15 million records — from 1.8 seconds to 61 microseconds.
 
-An enterprise-grade, high-throughput time-series data platform engineered from the ground up to handle massive analytical workloads. This project demonstrates advanced database infrastructure design, connection pooling optimization, physical table layout strategies, and multi-tier query optimization across 15 million time-series records.
+A backend analytics platform that simulates a real SaaS telemetry system (think Datadog or New Relic) — 100 tenants, 530 devices, 15 million log records. The project isn't about the API. It's about understanding how PostgreSQL executes queries under the hood, and systematically proving that with EXPLAIN ANALYZE benchmarks at every step.
 
-🏗️ Core System Architecture
+**Stack:** Node.js · PostgreSQL 16 · PgBouncer · Express.js · AWS EC2 (t3.medium)
 
-The platform architecture transforms a standard, flat database model into a highly resilient, multi-tiered infrastructure capable of executing complex analytical aggregation in microseconds.
+---
 
-[ Client Request ]
-               │
-               ▼
-   [ Node.js / Express API ]
-               │
-       (Port 6432 Proxy)
-               ▼
-         [ PgBouncer ]   ◀── (Transaction Pool Mode, Max 1000 Conns)
-               │
-       (Port 5432 Native)
-               ▼
-      [ PostgreSQL Engine ]
-               │
-       ┌───────┴────────────────────────────────────────┐
-       ▼                                                ▼
-┌────────────────────────────────────────┐   ┌────────────────────────────────────┐
-│      Fact Table: telemetry_logs        │   │ Dimension / Aggregation Layer      │
-├────────────────────────────────────────┤   ├────────────────────────────────────┤
-│  • Range Partitioning (By Month)       │   │  • tenants (Dimension)             │
-│  • Partition Pruning Active            │   │  • devices (Dimension)             │
-│  • Composite B-Tree Mapping (1.77MB)   │   │  • daily_telemetry_rollups (Table) │
-└────────────────────────────────────────┘   └────────────────────────────────────┘
+## What This Project Demonstrates
 
-🚀 Architectural Milestones
+Most backend engineers know how to add an index. This project goes further — it benchmarks five distinct database strategies on the same query, reads the query planner output at each step, and makes data-backed decisions about tradeoffs between speed, storage, and architecture.
 
-Milestone 1: High-Velocity Data Ingestion Pipeline
+---
 
-To bypass the overhead of standard, line-by-line SQL INSERT operations which choke under load, the ingestion layer utilizes Node.js asynchronous disk-buffering paired with a non-blocking pg-copy-streams pipeline.
+## The Performance Journey
 
-Mechanism: Data is generated linearly into temporary Tab-Separated Value (TSV) disk buffers and piped directly into PostgreSQL's internal binary COPY protocol via a stream pipeline.
+Same query. Same data. Five different strategies.
 
-Impact: Slipped total ingestion time for 15,000,000 rows from 236.68 seconds down to 83.71 seconds—an immediate 2.8x throughput increase.
-
-Milestone 2: Connection Pooling via PgBouncer Proxy
-
-Direct application-to-database connections create severe process fork overhead in PostgreSQL. To mitigate this, an independent PgBouncer proxy layer was introduced.
-
-Configuration (pgbouncer.ini):
-
-pool_mode = transaction (Releases server processes immediately after a transaction completes).
-
-listen_port = 6432
-
-max_client_conn = 1000 (Scales concurrent client capacity).
-
-default_pool_size = 20 (Constrains actual backend PostgreSQL worker processes to a strict, highly efficient pool).
-
-Milestone 3: Range Partitioning & Partition Pruning
-
-nstead of storing 15 million rows in a single, flat heap table—forcing the CPU to evaluate millions of irrelevant records during time-window lookups—the data is physically segregated on disk using Table Partitioning by Range on the created_at timestamp.
-
-Structure: The parent table telemetry_logs acts as a logical router, while sub-tables physically isolate records by monthly boundaries (telemetry_logs_m1 for April, telemetry_logs_m2 for May, and telemetry_logs_m3 for June).
-
-Impact: Queries targeting specific time frames invoke native Partition Pruning. The engine completely ignores non-matching sub-tables on disk without reading them, reducing the raw sequential scan space by 98.3%.
-
-Milestone 4: Indexing Philosophies (B-Tree vs. BRIN)
-
-Inside the active June partition (telemetry_logs_m3), two drastically different indexing designs were deployed and benchmarked to evaluate the structural trade-off between physical disk footprint and lookup efficiency:
-
-Composite B-Tree (tenant_id, status, created_at): Explicitly maps node points to exact row addresses. Physical size: 1,776 kB (1.77 MB).
-
-Block Range Index (BRIN) (created_at): Exploits the natural physical ordering of time-series data. Instead of row pointers, it stores only the minimum and maximum timestamp for 1MB block pages. Physical size: 24 kB (a 74x storage optimization delta over B-Tree).
-
-Engineering Insight: While BRIN yields a near-zero disk footprint, it acts as a lossy index. In compact, high-traffic active partitions, the PostgreSQL query planner chooses a highly precise B-Tree Bitmap Scan over a BRIN block scan because loading block pages for runtime validation incurs higher CPU overhead.
-
-
-Milestone 5: Pre-Aggregation & Automated Summary Rollups
-
-Running heavy aggregate operations (COUNT, AVG) across millions of live records for standard dashboard analytics is an anti-pattern under heavy concurrent traffic. The system introduces an asynchronous data compilation pipeline utilizing a high-density summary rollup table (daily_telemetry_rollups).
-
-Mechanism: A batch processing query sweeps granular logs, compresses metrics down to unique (log_date, tenant_id, status) boundaries, and saves the pre-calculated figures.
-
-Impact: Dashboard aggregations target the tiny summary rows directly, dropping query execution cost from seconds to 61 microseconds.
-
-📊 Query Performance Evolution
-
-The following real-world EXPLAIN ANALYZE metrics chronicle the performance optimization curve across the development lifecycle, executing an identical analytical dashboard query across 15,000,000 logs:
-
-SELECT tenant_id, status, count(*), ROUND(AVG(cpu_utilization), 2) as avg_cpu
+```sql
+SELECT tenant_id, status, COUNT(*), ROUND(AVG(cpu_utilization), 2) AS avg_cpu
 FROM telemetry_logs
 WHERE tenant_id = 5 AND status = 'ERROR'
-  AND created_at >= '2026-06-01 00:00:00' AND created_at <= '2026-06-30 23:59:59'
+  AND created_at >= '2026-06-01' AND created_at <= '2026-06-30'
 GROUP BY tenant_id, status;
+```
 
-1. Raw Flat Table Layout (Baseline)
+| Strategy | Rows Evaluated | Execution Time | Gain |
+|---|---|---|---|
+| Flat heap table, no indexes | 15,000,000 | 1,831 ms | Baseline |
+| Range partitioning, no indexes | ~5,000,000 | 32 ms | 56x |
+| Partitioning + composite B-Tree | 380 | 1.4 ms | 1,300x |
+| Pre-aggregated rollup table | 3 | **0.061 ms** | **30,000x** |
 
-	Execution Strategy: Parallel Seq Scan on the entire unindexed heap table.
-	Overhead: CPU had to read and discard 14,999,430 rows across parallel execution loops.
-	Execution Time: 1,831.259 ms
+---
 
-2. Range Partitioned Layout (No Index)
+## Milestone Breakdown
 
-	Execution Strategy: Parallel Seq Scan on telemetry_logs_m3 exclusively.
-	Overhead: Native Partition Pruning activated. Tables for April and May were completely bypassed, dropping the search horizon from 15M records down to 5M records instantly.
-	Execution Time: 32.573 ms (56x faster than baseline)
+### Milestone 1 — Bulk Data Ingestion
+**Problem:** Standard `INSERT` statements can't load 15M rows without crashing Node's memory heap.
 
-3. Partitioned Layout + Composite B-Tree Index
+**Solution:** Stream data directly into PostgreSQL using the `COPY` protocol via `pg-copy-streams`. Instead of the application touching each row individually, raw data flows through as a stream — no heap allocation spikes, no row-level locking.
 
-	Execution Strategy: Bitmap Index Scan on the child partition index.
-	Overhead: Engine bypassed sequential scanning completely, utilizing index pointers to selectively grab the exact data pages holding target records.
-	Execution Time: 1.400 ms (1,300x faster than baseline)
+**Result:** 236 seconds → 83 seconds. Memory stayed flat throughout.
 
-4. Pre-Aggregated Summary Rollup Layer
-	
-	Execution Strategy: Bitmap Index Scan on daily_telemetry_rollups.
-	Overhead: The system executed zero on-the-fly calculations. It read exactly 3 rows inside a microscopic 25kB memory buffer.
-	Execution Time: 0.061 ms (61 Microseconds) (30,000x faster than baseline)
+---
 
+### Milestone 2 — Connection Pooling (PgBouncer)
+**Problem:** PostgreSQL forks a new backend process per connection. Under concurrent load, this causes memory exhaustion.
 
-📈 Performance Ledger Summary
+**Solution:** PgBouncer in `transaction` pool mode sits on port `6432` and multiplexes up to 1,000 client connections through a fixed pool of 20 real PostgreSQL backend processes. Connections are released back to the pool the moment a transaction completes.
 
-Development Phase,Strategy Applied,June Index Size,Rows Evaluated,Query Speed,Performance Lift
-Phase 1,Flat Heap Table,0 MB,"15,000,000","1,831.259 ms",Baseline
-Phase 2,Range Partitioning,0 MB,"~5,000,000",32.573 ms,56x Speedup
-Phase 3,Partitioning + B-Tree,1.77 MB,380,1.400 ms,"1,300x Speedup"
-Phase 4,Pre-Aggregated Rollups,24 KB (Summary)
+**Config:**
+```ini
+pool_mode = transaction
+max_client_conn = 1000
+default_pool_size = 20
+```
 
-🛠️ Environment Database Setup & Reproducibility
+---
 
-File 1: schema.js
-Deploys core identity dimensions, handles the logical parent tables, and bounds physical month-by-month partitions.
+### Milestone 3 — Range Partitioning
+**Problem:** A flat 15M row table forces PostgreSQL to scan every record even when you only want one month of data.
 
-const { Pool } = require('pg');
-require('dotenv').config();
+**Solution:** Partition `telemetry_logs` by month on `created_at`. The parent table acts as a router — queries with date filters trigger automatic partition pruning, and PostgreSQL doesn't read April or May data at all when you ask for June.
 
-// Connect via the PgBouncer Proxy port
-const pool = new Pool({ 
-  connectionString: process.env.DATABASE_URL.replace(':5432/', ':6432/') 
-});
+**Result:** 1,831 ms → 32 ms. Zero indexes. Pure disk organisation.
 
-const ddl = `
-  DROP TABLE IF EXISTS telemetry_logs CASCADE;
-  DROP TABLE IF EXISTS devices CASCADE;
-  DROP TABLE IF EXISTS tenants CASCADE;
+```
+telemetry_logs (parent — logical router)
+├── telemetry_logs_m1  (April)
+├── telemetry_logs_m2  (May)
+└── telemetry_logs_m3  (June)  ← only this gets touched for June queries
+```
 
-  CREATE TABLE tenants (
-      id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-      name VARCHAR(100) NOT NULL,
-      tier VARCHAR(20) DEFAULT 'standard',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
+---
 
-  CREATE TABLE devices (
-      id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-      tenant_id INT REFERENCES tenants(id) ON DELETE CASCADE,
-      name VARCHAR(50) NOT NULL,
-      status VARCHAR(20) DEFAULT 'active',
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-  );
+### Milestone 4 — B-Tree vs BRIN Indexing
+**Problem:** Which index is right for time-series telemetry data — and what does the tradeoff actually look like in practice?
 
-  CREATE TABLE telemetry_logs (
-      id BIGINT GENERATED ALWAYS AS IDENTITY,
-      tenant_id INT NOT NULL,
-      device_id INT NOT NULL,
-      cpu_utilization NUMERIC(5, 2),
-      memory_utilization NUMERIC(5, 2),
-      status VARCHAR(15) NOT NULL,
-      created_at TIMESTAMP NOT NULL,
-      PRIMARY KEY (id, created_at)
-  ) PARTITION BY RANGE (created_at);
+**Benchmark:**
 
-  CREATE TABLE telemetry_logs_m1 PARTITION OF telemetry_logs
-      FOR VALUES FROM ('2026-04-01') TO ('2026-05-01');
+| Index Type | Columns | Size | Query Time |
+|---|---|---|---|
+| Composite B-Tree | `(tenant_id, status, created_at)` | 1,776 kB | 1.4 ms |
+| BRIN | `(created_at)` | 24 kB | ~30 ms (forced) |
 
-  CREATE TABLE telemetry_logs_m2 PARTITION OF telemetry_logs
-      FOR VALUES FROM ('2026-05-01') TO ('2026-06-01');
+**Finding:** BRIN is 74x smaller but loses on granular tenant queries. It tracks min/max per 1MB block range — useful for full time-range scans, not for filtering by `tenant_id + status`. The B-Tree's Bitmap Index Scan wins because it maps exact row locations.
 
-  CREATE TABLE telemetry_logs_m3 PARTITION OF telemetry_logs
-      FOR VALUES FROM ('2026-06-01') TO ('2026-07-01');
-`;
+Column order in the B-Tree matters: `tenant_id` first (equality), `status` second (equality), `created_at` last (range). Reversing this order breaks the index's effectiveness.
 
-async function initSchema() {
-  try {
-    await pool.query(ddl);
-    console.log("🚀 Partitioned Schema successfully deployed through PgBouncer!");
-  } catch (err) {
-    console.error("❌ Schema deployment failed:", err);
-  } finally {
-    await pool.end();
-  }
-}
-initSchema();
+---
 
-File 2: seeder.js
-Asynchronously materializes background constraints and streams 15 million time-series records cleanly across partition boundaries.
+### Milestone 5 — Pre-Aggregated Rollup Table
+**Problem:** Running `COUNT` and `AVG` across millions of rows at query time is expensive for dashboard endpoints that run constantly.
 
-const fs = require('fs');
-const { Pool } = require('pg');
-const { from: copyFrom } = require('pg-copy-streams');
-const { pipeline } = require('stream/promises');
-require('dotenv').config();
+**Solution:** A batch job pre-computes metrics and stores them in `daily_telemetry_rollups`, keyed by `(log_date, tenant_id, status)`. Dashboard queries read 3 rows instead of millions.
 
-const pool = new Pool({ 
-  connectionString: process.env.DATABASE_URL.replace(':5432/', ':6432/') 
-});
+**Result:** 1,831 ms → 0.061 ms. The planner used 25kB of memory. The query was done before it started.
 
-const FILE_PATH = './telemetry_data.tsv';
-const TOTAL_ROWS = 15000000;
+---
 
-async function startSeeding() {
-  const startTime = process.hrtime.bigint();
-  const client = await pool.connect();
+### Milestone 6 — Intelligent Query Routing (API)
+The Express API routes requests to the appropriate database layer based on what's being asked.
 
-  try {
-    console.log("⏳ Provisioning dimension metadata using batched inserts...");
-    let tenantValues = [];
-    for (let i = 1; i <= 100; i++) {
-      tenantValues.push(`('Tenant_${i}', '${i <= 10 ? 'enterprise' : 'standard'}')`);
-    }
-    await client.query(`INSERT INTO tenants (name, tier) VALUES ${tenantValues.join(',')}`);
-
-    let deviceValues = [];
-    for (let tId = 1; tId <= 100; tId++) {
-      const deviceCount = tId <= 10 ? 15 : 4; 
-      for (let d = 1; d <= deviceCount; d++) {
-        deviceValues.push(`(${tId}, 'Device_${tId}_${d}', 'active')`);
-      }
-    }
-    await client.query(`INSERT INTO devices (tenant_id, name, status) VALUES ${deviceValues.join(',')}`);
-
-    console.log("⏳ Generating 15M records onto disk buffers...");
-    const writeStream = fs.createWriteStream(FILE_PATH);
-    let baseDate = new Date('2026-06-01T12:00:00Z');
-    let writtenRows = 0;
-
-    function writeData() {
-      let canWrite = true;
-      while (writtenRows < TOTAL_ROWS && canWrite) {
-        const rand = Math.random();
-        let tenantId = rand < 0.8 ? Math.floor(Math.random() * 10) + 1 : Math.floor(Math.random() * 90) + 11;
-        const maxDevices = tenantId <= 10 ? 15 : 4;
-        let deviceId = Math.floor(Math.random() * maxDevices) + 1;
-
-        const statusRand = Math.random();
-        const status = statusRand < 0.90 ? 'OK' : statusRand < 0.98 ? 'WARN' : 'ERROR';
-        const cpu = (Math.random() * 100).toFixed(2);
-        const mem = (Math.random() * 100).toFixed(2);
-
-        const dayOffset = Math.floor((writtenRows / TOTAL_ROWS) * 60); 
-        const logDate = new Date(baseDate.getTime() - dayOffset * 24 * 60 * 60 * 1000)
-          .toISOString().replace('T', ' ').replace('Z', '');
-
-        const row = `${tenantId}\t${deviceId}\t${cpu}\t${mem}\t${status}\t${logDate}\n`;
-        canWrite = writeStream.write(row);
-        writtenRows++;
-      }
-      if (writtenRows < TOTAL_ROWS) {
-        writeStream.once('drain', writeData);
-      } else {
-        writeStream.end();
-      }
-    }
-    
-    await new Promise((resolve) => {
-      writeStream.on('finish', resolve);
-      writeData();
-    });
-
-    console.log("✅ Piping asynchronously through pg-copy-streams pipeline...");
-    const pgStream = client.query(
-      copyFrom(`COPY telemetry_logs(tenant_id, device_id, cpu_utilization, memory_utilization, status, created_at) FROM STDIN WITH DELIMITER E'\\t'`)
-    );
-    const fileStream = fs.createReadStream(FILE_PATH);
-
-    await pipeline(fileStream, pgStream);
-    const duration = Number(process.hrtime.bigint() - startTime) / 1e9;
-    console.log(`\n🚀 Ingestion Complete! 15M rows deployed cleanly in ${duration.toFixed(2)} seconds.`);
-
-  } catch (err) {
-    console.error("❌ Seeding failure:", err);
-  } finally {
-    client.release();
-    if (fs.existsSync(FILE_PATH)) fs.unlinkSync(FILE_PATH);
-    await pool.end();
-  }
-}
-startSeeding();
-
-
-🔌 API Reference & Routing Optimization Matrix
-
-The API layer acts as an intelligent router. Depending on the query window and data density requested by the client, it targets specific database optimizations to maximize throughput and minimize resource consumption.
-
+```
 Incoming Request
-   │
-   ├─── /analytics/dashboard  ──► Targets: daily_telemetry_rollups (Microsecond Layer)
-   │
-   ├─── /analytics/realtime   ──► Targets: telemetry_logs (Partition Pruning + B-Tree)
-   │
-   └─── /telemetry [POST]     ──► Targets: PgBouncer Proxy Pool (High-Throughput Ingestion)
+├── /analytics/dashboard  → daily_telemetry_rollups  (0.061ms — pre-aggregated)
+├── /analytics/realtime   → telemetry_logs            (1.4ms — partition + B-Tree)
+└── /telemetry [POST]     → telemetry_logs via PgBouncer (high-throughput ingestion)
+```
 
+---
 
-Method,Endpoint,Data Source Layer,Performance Optimization,Primary Use Case
-GET,/api/v1/analytics/dashboard,daily_telemetry_rollups,Pre-Aggregated Index Scan,"Executive charts, wide date-range trends"
-GET,/api/v1/analytics/realtime,telemetry_logs (Fact Table),Partition Pruning + B-Tree,"Live diagnostics, recent lookbacks"
-GET,/api/v1/tenants/:id/status,telemetry_logs (Fact Table),Segmented Partition Aggregation,Weekly health distribution check
-POST,/api/v1/telemetry,telemetry_logs (Fact Table),PgBouncer Proxy Pool Ingestion,Live IoT device telemetry streaming
+### Milestone 7 — Security Hardening
+- `helmet` — HTTP header sanitisation (XSS, clickjacking, MIME sniffing)
+- `hpp` — blocks parameter pollution on query filters like `tenant_id`
+- 10kB payload cap on ingestion endpoints — prevents memory exhaustion via large body attacks
 
-1. High-Level Analytical Dashboard
-Returns pre-aggregated daily volume, average CPU utilization, and average memory utilization metrics broken down cleanly by status category.
+---
 
+## API Reference
 
-URL: /api/v1/analytics/dashboard
+| Method | Endpoint | Source | Use Case |
+|---|---|---|---|
+| `GET` | `/api/v1/analytics/dashboard` | Rollup table | Dashboard charts, date-range trends |
+| `GET` | `/api/v1/analytics/realtime` | Partitioned fact table | Live diagnostics, recent lookbacks |
+| `GET` | `/api/v1/tenants/:id/status` | Partitioned fact table | 7-day status distribution |
+| `POST` | `/api/v1/telemetry` | Partitioned fact table | Device telemetry ingestion |
 
-Method: GET
+### Quick Start
 
-Query Parameters:
+```bash
+# Clone and install
+git clone https://github.com/anooptechie/multi-tenant-analytics
+cd multi-tenant-analytics
+npm install
 
-tenant_id (required, integer) - Target enterprise tenant identifier.
+# Configure environment
+cp .env.example .env
+# Set DATABASE_URL in .env
 
-start_date (required, YYYY-MM-DD) - Bound window start.
+# Deploy schema
+node schema.js
 
-end_date (required, YYYY-MM-DD) - Bound window end.
+# Seed 15M records (~83 seconds)
+node seeder.js
 
-Example Request:
+# Start the API
+node index.js
+```
 
-curl "http://localhost:3000/api/v1/analytics/dashboard?tenant_id=5&start_date=2026-06-01&end_date=2026-06-30"
+---
 
-Example Response (Execution Time: ~0.06ms):
+## Infrastructure
 
-
-{
-  "status": "success",
-  "data_source": "pre_aggregated_rollups",
-  "results": 3,
-  "data": [
-    {
-      "log_date": "2026-06-01T00:00:00.000Z",
-      "status": "ERROR",
-      "total_logs": 380,
-      "avg_cpu_utilization": "50.52",
-      "avg_mem_utilization": "46.67"
-    },
-    {
-      "log_date": "2026-06-01T00:00:00.000Z",
-      "status": "OK",
-      "total_logs": 18106,
-      "avg_cpu_utilization": "50.10",
-      "avg_mem_utilization": "49.87"
-    }
-  ]
-}
-
-
-2. Live Granular Diagnostics
-Fetches raw, high-resolution telemetry log data streaming from active devices within a tight recent time frame.
-
-URL: /api/v1/analytics/realtime
-
-Method: GET
-
-Query Parameters:
-
-tenant_id (required, integer) - Target enterprise tenant identifier.
-
-hours_back (optional, integer, default: 1) - Rolling lookback window in hours.
-
-Example Request:
-
-curl "http://localhost:3000/api/v1/analytics/realtime?tenant_id=5&hours_back=2"
-
-Example Response (Execution Time: ~1.40ms):
-
-{
-  "status": "success",
-  "data_source": "partitioned_fact_table",
-  "results": 1,
-  "data": [
-    {
-      "id": 14210452,
-      "device_id": 4,
-      "cpu_utilization": "68.21",
-      "memory_utilization": "82.44",
-      "status": "OK",
-      "created_at": "2026-06-02T15:12:04.000Z"
-    }
-  ]
-}
-
-
-3. Tenant Operational Status Distribution
-Calculates status frequencies for a specific tenant across a standard trailing 7-day operational window.
-
-URL: /api/v1/tenants/:id/status
-
-Method: GET
-
-URL Parameters:
-
-id (required, integer) - The tenant ID routing route parameter.
-
-Example Request:
-
-curl "http://localhost:3000/api/v1/tenants/5/status"
-
-Example Response:
-
-{
-  "status": "success",
-  "tenant_id": 5,
-  "distribution": [
-    { "status": "ERROR", "count": "380" },
-    { "status": "OK", "count": "18106" },
-    { "status": "WARN", "count": "1642" }
-  ]
-}
-
-4. High-Throughput Telemetry Ingestion
-Accepts individual log streams arriving from active devices, securely handling schema insertion borders via proxy channels.
-
-URL: /api/v1/telemetry
-
-Method: POST
-
-Payload Headers: Content-Type: application/json
-
-Payload Parameters:
-
-tenant_id (required, integer)
-
-device_id (required, integer)
-
-cpu_utilization (required, numeric string/float)
-
-memory_utilization (required, numeric string/float)
-
-status (required, string: OK | WARN | ERROR)
-
-Example Request:
-
-curl -X POST http://localhost:3000/api/v1/telemetry \
-  -H "Content-Type: application/json" \
-  -d '{"tenant_id": 5, "device_id": 12, "cpu_utilization": 44.50, "memory_utilization": 72.10, "status": "OK"}'
-
-Example Response:
-
-{
-  "status": "accepted",
-  "record": {
-    "id": 15000001,
-    "created_at": "2026-06-02T15:24:11.231Z"
-  }
-}
-
-🔒 Route Hardening Boundaries
-To ensure production resiliency, the endpoint layer incorporates robust data-boundary defenses:
-
-HTTP Header Sanitization: Integrated helmet middleware to block cross-site scripting (XSS), clickjacking, and mime-type sniffing maneuvers.
-
-Payload Size Constraints: Strict JSON payload request capping restricted to 10kB to suppress memory exhaust / Denial of Service (DoS) exploits.
-
-Parameter Pollution Protection: Deployed hpp middleware to discard array-injection tactics over targeted query filters.
+- **EC2:** t3.medium (2 vCPU, 4GB RAM), 20GB gp3 EBS
+- **PostgreSQL tuning:** `shared_buffers = 1GB`, `effective_cache_size = 3GB`, `maintenance_work_mem = 256MB`
+- **PgBouncer:** Transaction pool mode, port 6432
+- **OS:** Ubuntu 24.04 LTS
